@@ -619,7 +619,6 @@ export default function App() {
     ) {
       fetchSeasons();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
   const teams = useMemo(() => buildTeams(rawData), [rawData]);
