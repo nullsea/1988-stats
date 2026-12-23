@@ -30,7 +30,7 @@ function seasonWeights(today = new Date()) {
 
 function seasonScore(winRate, kdaVal) {
   const kdaScore = Math.max(0, Math.min((kdaVal / 5) * 100, 100));
-  return winRate * 0.6 + kdaScore * 0.4;
+  return winRate * 0.8 + kdaScore * 0.2;
 }
 
 // 총 판수 이 미만은 팀점수 표에서 제외
