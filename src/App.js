@@ -5,6 +5,125 @@ import { podiumImageData } from './podium';
 const CSV_URL =
   'https://docs.google.com/spreadsheets/d/e/2PACX-1vSgVt3seVZVTmjXzLG53-VxTniaUeDScWFlGO_ecBr2pGaacdE772ovvPGOclILjnIjbtaQCUGzGLKH/pub?gid=281326721&single=true&output=csv';
 
+// ─── 시즌별 데이터 소스 (gid만 다름 = 같은 스프레드시트의 다른 탭) ───
+const SEASONS = [
+  {
+    id: 's26-2',
+    name: '26 S2',
+    url: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSgVt3seVZVTmjXzLG53-VxTniaUeDScWFlGO_ecBr2pGaacdE772ovvPGOclILjnIjbtaQCUGzGLKH/pub?gid=281326721&single=true&output=csv',
+  },
+  {
+    id: 's26-1',
+    name: '26 S1',
+    url: 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSgVt3seVZVTmjXzLG53-VxTniaUeDScWFlGO_ecBr2pGaacdE772ovvPGOclILjnIjbtaQCUGzGLKH/pub?gid=2099847752&single=true&output=csv',
+  },
+  // 2027년 3월부터: 아래 주석 해제하고 새 시즌 CSV 링크로 교체
+  // { id: 's27-1', name: '27 S1', url: '...&gid=XXXX&single=true&output=csv' },
+];
+
+function seasonWeights(today = new Date()) {
+  if (today >= new Date('2027-03-01')) {
+    return { 's26-1': 20, 's26-2': 30, 's27-1': 50 };
+  }
+  return { 's26-1': 30, 's26-2': 70 };
+}
+
+function seasonScore(winRate, kdaVal) {
+  const kdaScore = Math.max(0, Math.min((kdaVal / 5) * 100, 100));
+  return winRate * 0.6 + kdaScore * 0.4;
+}
+
+// 총 판수 이 미만은 팀점수 표에서 제외
+const SCORE_MIN_GAMES = 10;
+
+// 5개 포지션 순열 (120개)
+function permuteIdx(n) {
+  const res = [];
+  const used = new Array(n).fill(false);
+  const cur = [];
+  const rec = () => {
+    if (cur.length === n) {
+      res.push(cur.slice());
+      return;
+    }
+    for (let i = 0; i < n; i++) {
+      if (used[i]) continue;
+      used[i] = true;
+      cur.push(i);
+      rec();
+      cur.pop();
+      used[i] = false;
+    }
+  };
+  rec();
+  return res;
+}
+const PERM5 = permuteIdx(5);
+
+// 10명을 두 팀(5:5)으로, 점수합 차이가 최소가 되게
+function bestBalancedSplit(players, scoreOf) {
+  const n = players.length;
+  const half = Math.floor(n / 2);
+  const restIdx = [];
+  for (let i = 1; i < n; i++) restIdx.push(i);
+  let best = null;
+  const choose = (start, chosen) => {
+    if (chosen.length === half - 1) {
+      const inA = new Set([0, ...chosen]);
+      const A = [];
+      const B = [];
+      players.forEach((p, i) => (inA.has(i) ? A : B).push(p));
+      const sa = A.reduce((t, p) => t + scoreOf(p), 0);
+      const sb = B.reduce((t, p) => t + scoreOf(p), 0);
+      const diff = Math.abs(sa - sb);
+      if (
+        !best ||
+        diff < best.diff ||
+        (diff === best.diff && Math.random() < 0.3)
+      ) {
+        best = { A, B, sa, sb, diff };
+      }
+      return;
+    }
+    for (let i = start; i < restIdx.length; i++) {
+      chosen.push(restIdx[i]);
+      choose(i + 1, chosen);
+      chosen.pop();
+    }
+  };
+  choose(0, []);
+  return best;
+}
+
+// 한 팀(5명)에 포지션 배정: 숙련도 최대 + 잠긴 포지션 회피
+function assignPositions(team, affinityOf, lockedOf) {
+  let best = null;
+  let bestAny = null;
+  PERM5.forEach((perm) => {
+    let score = 0;
+    let ok = true;
+    for (let pi = 0; pi < 5; pi++) {
+      const player = team[pi];
+      const pos = POSITION_ORDER[perm[pi]];
+      if (lockedOf(player).includes(pos)) ok = false;
+      score += affinityOf(player, pos);
+    }
+    if (!bestAny || score > bestAny.score) bestAny = { perm, score };
+    if (ok && (!best || score > best.score)) best = { perm, score };
+  });
+  const chosen = best || bestAny;
+  const out = team.map((player, pi) => ({
+    name: player.name,
+    score: player.score,
+    pos: POSITION_ORDER[chosen.perm[pi]],
+    relaxed: !best,
+  }));
+  out.sort(
+    (a, b) => POSITION_ORDER.indexOf(a.pos) - POSITION_ORDER.indexOf(b.pos)
+  );
+  return out;
+}
+
 const CHAMP_MAP = {
   가렌: 'Garen',
   갈리오: 'Galio',
@@ -427,6 +546,12 @@ export default function App() {
   const [chemyFilter, setChemyFilter] = useState('all');
   const [rivalFilter, setRivalFilter] = useState('all');
   const [champSort, setChampSort] = useState('games');
+  const [seasonRaw, setSeasonRaw] = useState({});
+  const [seasonLoading, setSeasonLoading] = useState(false);
+  const [seasonErr, setSeasonErr] = useState(null);
+  const [teamChecked, setTeamChecked] = useState({});
+  const [teamResult, setTeamResult] = useState(null);
+  const [wonPos, setWonPos] = useState({});
 
   const winW = useWindowWidth();
   const isMobile = winW < 640;
@@ -459,6 +584,43 @@ export default function App() {
   useEffect(() => {
     fetchData();
   }, []);
+
+  const fetchSeasons = () => {
+    setSeasonLoading(true);
+    setSeasonErr(null);
+    Promise.all(
+      SEASONS.map((s) =>
+        fetch(s.url)
+          .then((r) => {
+            if (!r.ok) throw new Error(`${s.name} HTTP ${r.status}`);
+            return r.text();
+          })
+          .then((t) => [s.id, parseCSV(t)])
+      )
+    )
+      .then((pairs) => {
+        const m = {};
+        pairs.forEach(([id, rows]) => (m[id] = rows));
+        setSeasonRaw(m);
+        setSeasonLoading(false);
+      })
+      .catch((e) => {
+        setSeasonErr(e.message);
+        setSeasonLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    if (
+      (tab === 'score' || tab === 'teams') &&
+      !seasonLoading &&
+      !seasonErr &&
+      Object.keys(seasonRaw).length === 0
+    ) {
+      fetchSeasons();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   const teams = useMemo(() => buildTeams(rawData), [rawData]);
   const games = useMemo(() => buildGames(rawData), [rawData]);
@@ -618,6 +780,127 @@ export default function App() {
     () => playerStats.filter((p) => p.games >= 15),
     [playerStats]
   );
+
+  // ─── 시즌 가중 실력 점수 (이름 기준으로 시즌 합산) ───
+  const scoreRows = useMemo(() => {
+    const ids = SEASONS.map((s) => s.id).filter((id) => seasonRaw[id]);
+    if (ids.length === 0) return [];
+    const weights = seasonWeights();
+    const perSeason = {};
+    ids.forEach((id) => {
+      const agg = {};
+      seasonRaw[id].forEach((r) => {
+        if (!r.name) return;
+        const a =
+          agg[r.name] ||
+          (agg[r.name] = { w: 0, l: 0, k: 0, d: 0, a: 0, games: 0 });
+        if (r.result === '승') a.w++;
+        else a.l++;
+        a.k += r.k;
+        a.d += r.d;
+        a.a += r.a;
+        a.games++;
+      });
+      perSeason[id] = agg;
+    });
+    const names = new Set();
+    ids.forEach((id) =>
+      Object.keys(perSeason[id]).forEach((n) => names.add(n))
+    );
+    const rows = [];
+    names.forEach((name) => {
+      const seasons = [];
+      let wsum = 0;
+      let acc = 0;
+      let totalGames = 0;
+      ids.forEach((id) => {
+        const a = perSeason[id][name];
+        if (!a || a.games === 0) return;
+        const wr = (a.w / a.games) * 100;
+        const kv = kdaNum(a.k, a.d, a.a);
+        const sc = seasonScore(wr, kv);
+        const w = weights[id] || 0;
+        seasons.push({
+          id,
+          name: SEASONS.find((s) => s.id === id).name,
+          wr,
+          kdaStr: kda(a.k, a.d, a.a),
+          games: a.games,
+          weight: w,
+        });
+        wsum += w;
+        acc += sc * w;
+        totalGames += a.games;
+      });
+      if (wsum === 0 || seasons.length === 0) return;
+      rows.push({ name, score: acc / wsum, seasons, totalGames });
+    });
+    return rows
+      .filter((r) => r.totalGames >= SCORE_MIN_GAMES)
+      .sort((x, y) => y.score - x.score);
+  }, [seasonRaw]);
+
+  // 포지션 숙련도 (전 시즌 합산 판수)
+  const posAffinity = useMemo(() => {
+    const m = {};
+    Object.values(seasonRaw).forEach((rows) => {
+      rows.forEach((r) => {
+        if (!r.name || !r.pos) return;
+        const a = m[r.name] || (m[r.name] = {});
+        a[r.pos] = (a[r.pos] || 0) + 1;
+      });
+    });
+    return m;
+  }, [seasonRaw]);
+
+  const generateTeams = () => {
+    const picked = scoreRows.filter((p) => teamChecked[p.name]);
+    if (picked.length < 10) {
+      setTeamResult({
+        error: `참가자를 10명 이상 체크하세요 (현재 ${picked.length}명)`,
+      });
+      return;
+    }
+    const pool = [...picked];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const play = pool.slice(0, 10);
+    const bench = pool.slice(10).map((p) => p.name);
+    const split = bestBalancedSplit(play, (p) => p.score);
+    const toTeam = (arr) =>
+      arr
+        .map((pl) => ({ name: pl.name, score: pl.score }))
+        .sort((a, b) => b.score - a.score);
+    setTeamResult({
+      teamA: toTeam(split.A),
+      teamB: toTeam(split.B),
+      bench,
+      scoreA: split.sa,
+      scoreB: split.sb,
+    });
+  };
+
+  const recordWin = (which) => {
+    if (!teamResult || teamResult.error) return;
+    const winners = which === 'A' ? teamResult.teamA : teamResult.teamB;
+    setWonPos((prev) => {
+      const next = { ...prev };
+      winners.forEach((pl) => {
+        const set = new Set(next[pl.name] || []);
+        set.add(pl.pos);
+        next[pl.name] = [...set];
+      });
+      return next;
+    });
+    setTeamResult(null);
+  };
+
+  const resetSession = () => {
+    setWonPos({});
+    setTeamResult(null);
+  };
 
   const chemyPairs = useMemo(() => {
     const map = {};
@@ -1241,6 +1524,8 @@ export default function App() {
           { key: 'champs', label: '챔피언' },
           { key: 'positions', label: '포지션' },
           { key: 'rivals', label: '⚔️ 앙숙' },
+          { key: 'score', label: '📊 팀점수' },
+          { key: 'teams', label: '🎲 팀짜기' },
           { key: 'awards', label: '🏆 어워드' },
         ].map((t) => (
           <button
@@ -3265,6 +3550,497 @@ export default function App() {
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {tab === 'score' && (
+              <div>
+                <div
+                  style={{
+                    fontSize: '10px',
+                    color: '#5d7599',
+                    marginBottom: '14px',
+                    letterSpacing: '0.5px',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  시즌 가중 실력 점수 · 승률 60% + KDA 40% · 최근 시즌 가중치↑
+                </div>
+
+                {seasonLoading && <Spinner />}
+                {!seasonLoading && seasonErr && (
+                  <ErrorMsg msg={seasonErr} onRetry={fetchSeasons} />
+                )}
+                {!seasonLoading && !seasonErr && (
+                  <>
+                    <div
+                      style={{
+                        ...S.card,
+                        marginBottom: '14px',
+                        display: 'flex',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: '10px',
+                          color: '#5d7599',
+                          letterSpacing: '1px',
+                          textTransform: 'uppercase',
+                        }}
+                      >
+                        적용 가중치
+                      </span>
+                      {Object.entries(seasonWeights())
+                        .filter(([id]) => SEASONS.some((s) => s.id === id))
+                        .map(([id, w]) => (
+                          <span
+                            key={id}
+                            style={{
+                              fontSize: '11px',
+                              color: '#00d4ff',
+                              padding: '2px 8px',
+                              borderRadius: '10px',
+                              border: '1px solid #00d4ff44',
+                              background: '#00d4ff11',
+                            }}
+                          >
+                            {SEASONS.find((s) => s.id === id)?.name} {w}%
+                          </span>
+                        ))}
+                    </div>
+
+                    <div style={S.card}>
+                      {scoreRows.length === 0 && (
+                        <div style={{ fontSize: '11px', color: '#5d7599' }}>
+                          불러온 데이터가 없습니다
+                        </div>
+                      )}
+                      {scoreRows.map((p, i) => (
+                        <div
+                          key={p.name}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '10px',
+                            padding: '10px 0',
+                            borderBottom: '1px solid #1a2030',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: '24px',
+                              fontSize: '14px',
+                              fontWeight: 'bold',
+                              color:
+                                i === 0
+                                  ? '#ffd700'
+                                  : i === 1
+                                  ? '#aaa'
+                                  : i === 2
+                                  ? '#cd7f32'
+                                  : '#5d7599',
+                              textAlign: 'center',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {i + 1}
+                          </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: '13px',
+                                fontWeight: 'bold',
+                                marginBottom: '4px',
+                              }}
+                            >
+                              {p.name}
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                gap: '6px',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              {p.seasons.map((sea) => (
+                                <span
+                                  key={sea.id}
+                                  style={{
+                                    fontSize: '9px',
+                                    color: '#8899aa',
+                                    padding: '2px 6px',
+                                    borderRadius: '4px',
+                                    background: '#0a0e1a',
+                                    border: '1px solid #1e2d4a',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  <b style={{ color: '#00d4ff' }}>{sea.name}</b>{' '}
+                                  승 {sea.wr.toFixed(0)}% · KDA {sea.kdaStr} ·{' '}
+                                  {sea.games}판 · {sea.weight}%
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              textAlign: 'right',
+                              minWidth: '56px',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: '20px',
+                                fontWeight: 'bold',
+                                color: wrColor(p.score),
+                                lineHeight: 1,
+                              }}
+                            >
+                              {p.score.toFixed(1)}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: '9px',
+                                color: '#5d7599',
+                                marginTop: '3px',
+                              }}
+                            >
+                              총 {p.totalGames}판
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: '9px',
+                        color: '#5d7599',
+                        marginTop: '10px',
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      · 점수 = 승률×0.6 + KDA환산×0.4 (KDA 5.0 = 100점) · 시즌별
+                      가중 평균 · 데이터 있는 시즌만 반영해 가중치 재정규화
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {tab === 'teams' && (
+              <div>
+                <div
+                  style={{
+                    fontSize: '10px',
+                    color: '#5d7599',
+                    marginBottom: '14px',
+                    letterSpacing: '0.5px',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  오늘 참가자 체크 → 팀 생성. 팀점수로 양 팀 밸런스를 맞춥니다.
+                  (포지션은 인게임에서 알아서 — 이기면 교체)
+                </div>
+
+                {seasonLoading && <Spinner />}
+                {!seasonLoading && seasonErr && (
+                  <ErrorMsg msg={seasonErr} onRetry={fetchSeasons} />
+                )}
+                {!seasonLoading && !seasonErr && (
+                  <>
+                    <div style={{ ...S.card, marginBottom: '12px' }}>
+                      <div
+                        style={{
+                          ...S.label,
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '8px',
+                        }}
+                      >
+                        <span>
+                          참가자 체크 (
+                          {scoreRows.filter((p) => teamChecked[p.name]).length}
+                          명)
+                        </span>
+                        <span style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            onClick={() => {
+                              const all = {};
+                              scoreRows.forEach((p) => (all[p.name] = true));
+                              setTeamChecked(all);
+                            }}
+                            style={{
+                              background: '#0d1224',
+                              border: '1px solid #1e2d4a',
+                              color: '#8899aa',
+                              padding: '4px 8px',
+                              borderRadius: '4px',
+                              cursor: 'pointer',
+                              fontSize: '9px',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            전체선택
+                          </button>
+                          <button
+                            onClick={() => setTeamChecked({})}
+                            style={{
+                              background: '#0d1224',
+                              border: '1px solid #1e2d4a',
+                              color: '#8899aa',
+                              padding: '4px 8px',
+                              borderRadius: '4px',
+                              cursor: 'pointer',
+                              fontSize: '9px',
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            해제
+                          </button>
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: isNarrow
+                            ? 'repeat(2,1fr)'
+                            : 'repeat(auto-fill,minmax(130px,1fr))',
+                          gap: '6px',
+                        }}
+                      >
+                        {scoreRows.map((p) => {
+                          const on = !!teamChecked[p.name];
+                          return (
+                            <button
+                              key={p.name}
+                              onClick={() =>
+                                setTeamChecked((prev) => ({
+                                  ...prev,
+                                  [p.name]: !prev[p.name],
+                                }))
+                              }
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '7px 10px',
+                                borderRadius: '6px',
+                                cursor: 'pointer',
+                                fontFamily: 'inherit',
+                                textAlign: 'left',
+                                background: on ? '#00d4ff18' : '#0a0e1a',
+                                border: `1px solid ${
+                                  on ? '#00d4ff' : '#1e2d4a'
+                                }`,
+                                color: on ? '#e2e8f0' : '#5d7599',
+                              }}
+                            >
+                              <span
+                                style={{ fontSize: '12px', fontWeight: 'bold' }}
+                              >
+                                {on ? '✓ ' : ''}
+                                {p.name}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: '10px',
+                                  color: on ? '#00d4ff' : '#5d7599',
+                                }}
+                              >
+                                {p.score.toFixed(1)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: '8px',
+                        marginBottom: '14px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <button
+                        onClick={generateTeams}
+                        style={{
+                          flex: 1,
+                          minWidth: '120px',
+                          background: 'linear-gradient(90deg,#00d4ff,#0066cc)',
+                          border: 'none',
+                          color: '#001018',
+                          padding: '11px 16px',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '12px',
+                          fontWeight: 'bold',
+                          letterSpacing: '1px',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        팀 생성
+                      </button>
+                      <button
+                        onClick={resetSession}
+                        style={{
+                          background: '#0d1224',
+                          border: '1px solid #1e2d4a',
+                          color: '#8899aa',
+                          padding: '11px 16px',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '11px',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        세션 초기화
+                      </button>
+                    </div>
+
+                    {teamResult && teamResult.error && (
+                      <div
+                        style={{
+                          ...S.card,
+                          color: '#ffd700',
+                          fontSize: '12px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        {teamResult.error}
+                      </div>
+                    )}
+
+                    {teamResult && !teamResult.error && (
+                      <>
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr',
+                            gap: '12px',
+                            marginBottom: '12px',
+                          }}
+                        >
+                          {[
+                            {
+                              label: 'A팀',
+                              team: teamResult.teamA,
+                              sum: teamResult.scoreA,
+                              col: '#00d4ff',
+                            },
+                            {
+                              label: 'B팀',
+                              team: teamResult.teamB,
+                              sum: teamResult.scoreB,
+                              col: '#ec4899',
+                            },
+                          ].map((t) => (
+                            <div
+                              key={t.label}
+                              style={{
+                                ...S.card,
+                                border: `1px solid ${t.col}44`,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  marginBottom: '8px',
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: '14px',
+                                    fontWeight: 'bold',
+                                    color: t.col,
+                                    letterSpacing: '1px',
+                                  }}
+                                >
+                                  {t.label}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: '11px',
+                                    color: '#8899aa',
+                                  }}
+                                >
+                                  합 {t.sum.toFixed(1)}
+                                </span>
+                              </div>
+                              {t.team.map((pl) => (
+                                <div
+                                  key={pl.name}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    padding: '5px 0',
+                                    borderBottom: '1px solid #1a2030',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      flex: 1,
+                                      fontSize: '12px',
+                                      fontWeight: 'bold',
+                                    }}
+                                  >
+                                    {pl.name}
+                                  </span>
+                                  <span
+                                    style={{
+                                      fontSize: '10px',
+                                      color: '#5d7599',
+                                    }}
+                                  >
+                                    {pl.score.toFixed(1)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+
+                        <div
+                          style={{
+                            textAlign: 'center',
+                            fontSize: '11px',
+                            color: '#5d7599',
+                            marginBottom: '12px',
+                          }}
+                        >
+                          점수차{' '}
+                          {Math.abs(
+                            teamResult.scoreA - teamResult.scoreB
+                          ).toFixed(1)}
+                        </div>
+
+                        {teamResult.bench.length > 0 && (
+                          <div
+                            style={{
+                              ...S.card,
+                              fontSize: '11px',
+                              color: '#8899aa',
+                            }}
+                          >
+                            <span style={{ color: '#5d7599' }}>대기 </span>
+                            {teamResult.bench.join(', ')}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
               </div>
             )}
           </>
